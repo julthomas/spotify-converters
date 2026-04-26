@@ -17,7 +17,7 @@ except ImportError:
           file=sys.stderr)
     sys.exit(1)
 
-CONFIG_PATH = Path.home() / ".config" / "spotify2qobuz.conf"
+DEFAULT_CONFIG_PATH = Path.home() / ".config" / "spotify2qobuz.conf"
 
 CONFIG_TEMPLATE = """\
 [spotify]
@@ -41,19 +41,19 @@ user_auth_token =
 # Config
 # ---------------------------------------------------------------------------
 
-def load_config():
-    if not CONFIG_PATH.exists():
-        print(f"Config file not found: {CONFIG_PATH}", file=sys.stderr)
+def load_config(config_path):
+    if not config_path.exists():
+        print(f"Config file not found: {config_path}", file=sys.stderr)
         print(f"Run with --dump-config to generate a template.", file=sys.stderr)
         sys.exit(1)
 
     cfg = configparser.ConfigParser()
-    cfg.read(CONFIG_PATH)
+    cfg.read(config_path)
 
     def get(section, key, required=True):
         val = cfg.get(section, key, fallback="").strip()
         if required and not val:
-            print(f"Missing config: [{section}] {key} in {CONFIG_PATH}",
+            print(f"Missing config: [{section}] {key} in {config_path}",
                   file=sys.stderr)
             sys.exit(1)
         return val
@@ -226,6 +226,8 @@ def main():
                         help="Spotify playlist URL, URI, or ID")
     parser.add_argument("name", nargs="?",
                         help="Qobuz playlist name (default: same as Spotify)")
+    parser.add_argument("-c", "--config", type=Path, default=DEFAULT_CONFIG_PATH,
+                        help=f"Path to config file (default: {DEFAULT_CONFIG_PATH})")
     parser.add_argument("--dump-config", action="store_true",
                         help="Print a config file template and exit")
     parser.add_argument("--dry-run", action="store_true",
@@ -245,7 +247,7 @@ def main():
         print(f"Cannot parse playlist ID from: {args.playlist}", file=sys.stderr)
         sys.exit(1)
 
-    cfg = load_config()
+    cfg = load_config(args.config)
 
     # --- Spotify ---
     print(f"Authenticating with Spotify...")
