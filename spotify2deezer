@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+
+import sys
+import os
+import re
+import json
+import time
+import argparse
+import configparser
+from pathlib import Path
+
+try:
+    import requests
+except ImportError:
+    print("Error: 'requests' module required. Install with: pip install requests",
+          file=sys.stderr)
+    sys.exit(1)
+
+DEFAULT_CONFIG_PATH = Path.home() / ".config" / "spotify2deezer.conf"
+
+CONFIG_TEMPLATE = """\
+[spotify]
+# From https://developer.spotify.com/dashboard → your app → Settings
+client_id =
+client_secret =
+
+[deezer]
+# ARL cookie extracted from your browser (see README.deezer.md)
+# Log into deezer.com → DevTools (F12) → Application → Cookies → arl
+arl =
+"""
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+def load_config(config_path):
+    if not config_path.exists():
+        print(f"Config file not found: {config_path}", file=sys.stderr)
+        print(f"Run with --dump-config to generate a template.", file=sys.stderr)
+        sys.exit(1)
+
+    cfg = configparser.ConfigParser()
+    cfg.read(config_path)
+
+    def get(section, key, required=True):
+        val = cfg.get(section, key, fallback="").strip()
+        if required and not val:
+            print(f"Missing config: [{section}] {key} in {config_path}",
+                  file=sys.stderr)
+            sys.exit(1)
+        return val
+
+    return {
+        "spotify_client_id":     get("spotify", "client_id"),
+        "spotify_client_secret": get("spotify", "client_secret"),
+        "deezer_arl":            get("deezer", "arl"),
+    }
+
+# ---------------------------------------------------------------------------
+# Spotify
+# ---------------------------------------------------------------------------
+
+SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
+SPOTIFY_API       = "https://api.spotify.com/v1"
+
+def spotify_auth(client_id, client_secret):
+    """Client Credentials flow → access token."""
+    resp = requests.post(SPOTIFY_TOKEN_URL, data={
+        "grant_type": "client_credentials",
+    }, auth=(client_id, client_secret))
+    resp.raise_for_status()
+    token = resp.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+def parse_playlist_id(arg):
+    """Extract playlist ID from a URL, URI, or bare ID."""
+    m = re.search(r'playlist[/:]([A-Za-z0-9]+)', arg)
+    if m:
+        return m.group(1)
+    if re.match(r'^[A-Za-z0-9]{10,}$', arg):
+        return arg
+    return None
+
+
+def spotify_get_playlist(headers, playlist_id):
+    """Fetch playlist metadata."""
+    resp = requests.get(f"{SPOTIFY_API}/playlists/{playlist_id}",
+                        headers=headers,
+                        params={"fields": "name,description,owner(display_name)"})
+    resp.raise_for_status()
+    return resp.json()
+
+
+def spotify_get_tracks(headers, playlist_id):
+    """Fetch all tracks from a playlist (handles pagination)."""
+    tracks = []
+    url = f"{SPOTIFY_API}/playlists/{playlist_id}/items"
+    params = {
+        "fields": "items(track(name,artists(name),album(name),external_ids,id,duration_ms)),next",
+        "limit": 100,
+    }
+
+    while url:
+        resp = requests.get(url, headers=headers, params=params)
+        resp.raise_for_status()
+        data = resp.json()
+
+        for item in data.get("items", []):
+            t = item.get("track")
+            if not t or not t.get("name"):
+                continue
+            tracks.append({
+                "name":    t["name"],
+                "artists": [a["name"] for a in t.get("artists", [])],
+                "album":   t.get("album", {}).get("name", ""),
+                "isrc":    t.get("external_ids", {}).get("isrc", ""),
+                "duration_ms": t.get("duration_ms", 0),
+            })
+
+        url = data.get("next")
+        params = {}
+
+    return tracks
+
+# ---------------------------------------------------------------------------
+# Deezer (public API for search, internal gateway API for write operations)
+# ---------------------------------------------------------------------------
+
+DEEZER_API = "https://api.deezer.com"
+DEEZER_GW  = "https://www.deezer.com/ajax/gw-light.php"
+
+
+class DeezerSession:
+    """Deezer session using ARL cookie for authentication."""
+
+    def __init__(self, arl):
+        self.session = requests.Session()
+        self.session.cookies.set("arl", arl, domain=".deezer.com")
+        self.api_token = None
+        self._authenticate()
+
+    def _authenticate(self):
+        """Get CSRF token (api_token) from getUserData."""
+        resp = self.session.post(DEEZER_GW, params={
+            "method": "deezer.getUserData",
+            "input": "3",
+            "api_version": "1.0",
+            "api_token": "",
+        })
+        resp.raise_for_status()
+        data = resp.json()
+        user = data.get("results", {})
+        self.api_token = user.get("checkForm")
+        user_id = user.get("USER", {}).get("USER_ID", 0)
+
+        if not self.api_token or user_id == 0:
+            print("Deezer authentication failed: invalid or expired ARL cookie.",
+                  file=sys.stderr)
+            print("Extract a fresh ARL from your browser (see README.deezer.md).",
+                  file=sys.stderr)
+            sys.exit(1)
+
+        name = user.get("USER", {}).get("BLOG_NAME", "?")
+        print(f"Logged in to Deezer as: {name}")
+
+    def _gw_call(self, method, params=None):
+        """Call the Deezer gateway API."""
+        resp = self.session.post(DEEZER_GW, params={
+            "method": method,
+            "input": "3",
+            "api_version": "1.0",
+            "api_token": self.api_token,
+        }, json=params or {})
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("error"):
+            print(f"Deezer gateway error ({method}): {data['error']}",
+                  file=sys.stderr)
+        return data.get("results")
+
+    def create_playlist(self, name):
+        """Create a new playlist, return playlist_id."""
+        result = self._gw_call("playlist.create", {
+            "title": name,
+            "status": 0,  # 0 = private
+        })
+        if not result:
+            print("Failed to create playlist.", file=sys.stderr)
+            sys.exit(1)
+        return result
+
+    def add_tracks(self, playlist_id, track_ids):
+        """Add tracks to a playlist."""
+        if not track_ids:
+            return
+        songs = [[tid, 0] for tid in track_ids]
+        self._gw_call("playlist.addSongs", {
+            "playlist_id": playlist_id,
+            "songs": songs,
+        })
+
+
+def deezer_search_track(isrc="", artist="", title=""):
+    """Search for a track on Deezer. Try ISRC first, then artist+title."""
+    if isrc:
+        resp = requests.get(f"{DEEZER_API}/track/isrc:{isrc}")
+        if resp.status_code == 200:
+            data = resp.json()
+            if data.get("id") and not data.get("error"):
+                return data["id"]
+
+    if artist and title:
+        query = f'artist:"{artist}" track:"{title}"'
+        resp = requests.get(f"{DEEZER_API}/search",
+                            params={"q": query, "limit": 5, "strict": "on"})
+        resp.raise_for_status()
+        tracks = resp.json().get("data", [])
+        if tracks:
+            title_lower = title.lower()
+            for t in tracks:
+                if t.get("title", "").lower() == title_lower:
+                    return t["id"]
+            return tracks[0]["id"]
+
+        # Retry without strict mode
+        resp = requests.get(f"{DEEZER_API}/search",
+                            params={"q": f"{artist} {title}", "limit": 5})
+        resp.raise_for_status()
+        tracks = resp.json().get("data", [])
+        if tracks:
+            return tracks[0]["id"]
+
+    return None
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Copy a Spotify playlist to Deezer")
+    parser.add_argument("playlist",  nargs="?",
+                        help="Spotify playlist URL, URI, or ID")
+    parser.add_argument("name", nargs="?",
+                        help="Deezer playlist name (default: same as Spotify)")
+    parser.add_argument("-c", "--config", type=Path, default=DEFAULT_CONFIG_PATH,
+                        help=f"Path to config file (default: {DEFAULT_CONFIG_PATH})")
+    parser.add_argument("--dump-config", action="store_true",
+                        help="Print a config file template and exit")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Search tracks on Deezer but don't create the playlist")
+    args = parser.parse_args()
+
+    if args.dump_config:
+        print(CONFIG_TEMPLATE)
+        sys.exit(0)
+
+    if not args.playlist:
+        parser.print_help()
+        sys.exit(1)
+
+    playlist_id = parse_playlist_id(args.playlist)
+    if not playlist_id:
+        print(f"Cannot parse playlist ID from: {args.playlist}", file=sys.stderr)
+        sys.exit(1)
+
+    cfg = load_config(args.config)
+
+    # --- Spotify ---
+    print(f"Authenticating with Spotify...")
+    sp_headers = spotify_auth(cfg["spotify_client_id"], cfg["spotify_client_secret"])
+
+    print(f"Fetching playlist {playlist_id}...")
+    playlist_meta = spotify_get_playlist(sp_headers, playlist_id)
+    playlist_name = args.name or playlist_meta.get("name", "Imported playlist")
+    owner = playlist_meta.get("owner", {}).get("display_name", "?")
+    print(f"Playlist: \"{playlist_name}\" by {owner}")
+
+    tracks = spotify_get_tracks(sp_headers, playlist_id)
+    print(f"Found {len(tracks)} tracks on Spotify.")
+
+    if not tracks:
+        print("Nothing to do.", file=sys.stderr)
+        sys.exit(0)
+
+    # --- Search tracks on Deezer (public API, no auth needed) ---
+    print(f"Searching tracks on Deezer...")
+    found = []       # (spotify_track, deezer_id)
+    not_found = []   # spotify_track
+
+    for i, track in enumerate(tracks, 1):
+        artist_str = ", ".join(track["artists"])
+        label = f"{artist_str} — {track['name']}"
+
+        did = deezer_search_track(
+            isrc=track["isrc"],
+            artist=track["artists"][0] if track["artists"] else "",
+            title=track["name"],
+        )
+
+        if did:
+            found.append((track, did))
+            status = "OK"
+        else:
+            not_found.append(track)
+            status = "NOT FOUND"
+
+        print(f"  [{i}/{len(tracks)}] {status}  {label}")
+
+    print()
+    print(f"Found on Deezer: {len(found)}/{len(tracks)}")
+
+    if not_found:
+        print(f"Not found ({len(not_found)}):")
+        for t in not_found:
+            artist_str = ", ".join(t["artists"])
+            print(f"  - {artist_str} — {t['name']}")
+
+    if not found:
+        print("No tracks to add.", file=sys.stderr)
+        sys.exit(0)
+
+    if args.dry_run:
+        print("\n(dry-run: not creating playlist)")
+        sys.exit(0)
+
+    # --- Deezer auth (only needed for write operations) ---
+    print(f"Authenticating with Deezer...")
+    dz = DeezerSession(cfg["deezer_arl"])
+
+    # --- Create Deezer playlist and add tracks ---
+    print(f"Creating Deezer playlist \"{playlist_name}\"...")
+    dz_playlist_id = dz.create_playlist(playlist_name)
+    print(f"Playlist created (id: {dz_playlist_id})")
+
+    # Add tracks in batches of 50
+    deezer_ids = [did for _, did in found]
+    batch_size = 50
+    for i in range(0, len(deezer_ids), batch_size):
+        batch = deezer_ids[i:i + batch_size]
+        dz.add_tracks(dz_playlist_id, batch)
+        print(f"  Added tracks {i + 1}-{min(i + batch_size, len(deezer_ids))}")
+
+    print(f"\nDone! {len(found)} tracks added to \"{playlist_name}\" on Deezer.")
+    if not_found:
+        print(f"({len(not_found)} tracks were not found on Deezer)")
+
+
+if __name__ == "__main__":
+    main()
