@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+
+import sys
+import os
+import re
+import json
+import hashlib
+import time
+import argparse
+import configparser
+from pathlib import Path
+
+try:
+    import requests
+except ImportError:
+    print("Error: 'requests' module required. Install with: pip install requests",
+          file=sys.stderr)
+    sys.exit(1)
+
+CONFIG_PATH = Path.home() / ".config" / "spotify2qobuz.conf"
+
+CONFIG_TEMPLATE = """\
+[spotify]
+# From https://developer.spotify.com/dashboard → your app → Settings
+client_id =
+client_secret =
+
+[qobuz]
+# See script header for how to obtain these
+app_id =
+
+# Option A: provide the token directly (from browser dev tools)
+user_auth_token =
+
+# Option B: provide credentials, the script will log in for you
+#email =
+#password =
+"""
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+def load_config():
+    if not CONFIG_PATH.exists():
+        print(f"Config file not found: {CONFIG_PATH}", file=sys.stderr)
+        print(f"Run with --dump-config to generate a template.", file=sys.stderr)
+        sys.exit(1)
+
+    cfg = configparser.ConfigParser()
+    cfg.read(CONFIG_PATH)
+
+    def get(section, key, required=True):
+        val = cfg.get(section, key, fallback="").strip()
+        if required and not val:
+            print(f"Missing config: [{section}] {key} in {CONFIG_PATH}",
+                  file=sys.stderr)
+            sys.exit(1)
+        return val
+
+    return {
+        "spotify_client_id":     get("spotify", "client_id"),
+        "spotify_client_secret": get("spotify", "client_secret"),
+        "qobuz_app_id":          get("qobuz", "app_id"),
+        "qobuz_token":           get("qobuz", "user_auth_token", required=False),
+        "qobuz_email":           get("qobuz", "email", required=False),
+        "qobuz_password":        get("qobuz", "password", required=False),
+    }
+
+# ---------------------------------------------------------------------------
+# Spotify
+# ---------------------------------------------------------------------------
+
+SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
+SPOTIFY_API       = "https://api.spotify.com/v1"
+
+def spotify_auth(client_id, client_secret):
+    """Client Credentials flow → access token."""
+    resp = requests.post(SPOTIFY_TOKEN_URL, data={
+        "grant_type": "client_credentials",
+    }, auth=(client_id, client_secret))
+    resp.raise_for_status()
+    token = resp.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+def parse_playlist_id(arg):
+    """Extract playlist ID from a URL, URI, or bare ID."""
+    # https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=...
+    m = re.search(r'playlist[/:]([A-Za-z0-9]+)', arg)
+    if m:
+        return m.group(1)
+    # bare ID
+    if re.match(r'^[A-Za-z0-9]{10,}$', arg):
+        return arg
+    return None
+
+
+def spotify_get_playlist(headers, playlist_id):
+    """Fetch playlist metadata."""
+    resp = requests.get(f"{SPOTIFY_API}/playlists/{playlist_id}",
+                        headers=headers,
+                        params={"fields": "name,description,owner(display_name)"})
+    resp.raise_for_status()
+    return resp.json()
+
+
+def spotify_get_tracks(headers, playlist_id):
+    """Fetch all tracks from a playlist (handles pagination)."""
+    tracks = []
+    url = f"{SPOTIFY_API}/playlists/{playlist_id}/items"
+    params = {
+        "fields": "items(track(name,artists(name),album(name),external_ids,id,duration_ms)),next",
+        "limit": 100,
+    }
+
+    while url:
+        resp = requests.get(url, headers=headers, params=params)
+        resp.raise_for_status()
+        data = resp.json()
+
+        for item in data.get("items", []):
+            t = item.get("track")
+            if not t or not t.get("name"):
+                continue  # skip deleted/unavailable tracks
+            tracks.append({
+                "name":    t["name"],
+                "artists": [a["name"] for a in t.get("artists", [])],
+                "album":   t.get("album", {}).get("name", ""),
+                "isrc":    t.get("external_ids", {}).get("isrc", ""),
+                "duration_ms": t.get("duration_ms", 0),
+            })
+
+        url = data.get("next")
+        params = {}  # next URL already contains params
+
+    return tracks
+
+# ---------------------------------------------------------------------------
+# Qobuz
+# ---------------------------------------------------------------------------
+
+QOBUZ_API = "https://www.qobuz.com/api.json/0.2"
+
+def qobuz_headers(app_id, token):
+    return {
+        "X-App-Id": app_id,
+        "X-User-Auth-Token": token,
+    }
+
+
+def qobuz_login(app_id, email, password):
+    """Log in to Qobuz, return user_auth_token."""
+    md5pass = hashlib.md5(password.encode()).hexdigest()
+    resp = requests.post(f"{QOBUZ_API}/user/login", params={
+        "app_id": app_id,
+        "email": email,
+        "password": md5pass,
+    })
+    resp.raise_for_status()
+    data = resp.json()
+    token = data.get("user_auth_token")
+    if not token:
+        print("Qobuz login failed: no token in response", file=sys.stderr)
+        print(json.dumps(data, indent=2), file=sys.stderr)
+        sys.exit(1)
+    return token
+
+
+def qobuz_search_track(headers, isrc="", artist="", title=""):
+    """Search for a track on Qobuz. Try ISRC first, then artist+title."""
+    if isrc:
+        resp = requests.get(f"{QOBUZ_API}/track/search", headers=headers,
+                            params={"query": isrc, "limit": 1})
+        resp.raise_for_status()
+        tracks = resp.json().get("tracks", {}).get("items", [])
+        if tracks:
+            return tracks[0]["id"]
+
+    # Fallback: artist + title
+    if artist and title:
+        query = f"{artist} {title}"
+        resp = requests.get(f"{QOBUZ_API}/track/search", headers=headers,
+                            params={"query": query, "limit": 5})
+        resp.raise_for_status()
+        tracks = resp.json().get("tracks", {}).get("items", [])
+        if tracks:
+            # Pick the best match: prefer exact title match
+            title_lower = title.lower()
+            for t in tracks:
+                if t.get("title", "").lower() == title_lower:
+                    return t["id"]
+            # Otherwise take the first result
+            return tracks[0]["id"]
+
+    return None
+
+
+def qobuz_create_playlist(headers, name):
+    """Create a new playlist on Qobuz, return playlist_id."""
+    resp = requests.post(f"{QOBUZ_API}/playlist/create", headers=headers,
+                         params={"name": name, "is_public": "false"})
+    resp.raise_for_status()
+    data = resp.json()
+    return data["id"]
+
+
+def qobuz_add_tracks(headers, playlist_id, track_ids):
+    """Add tracks to a Qobuz playlist (batch)."""
+    if not track_ids:
+        return
+    # API accepts comma-separated track IDs
+    ids_str = ",".join(str(tid) for tid in track_ids)
+    resp = requests.post(f"{QOBUZ_API}/playlist/addTracks", headers=headers,
+                         params={"playlist_id": playlist_id, "track_ids": ids_str})
+    resp.raise_for_status()
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Copy a Spotify playlist to Qobuz")
+    parser.add_argument("playlist",  nargs="?",
+                        help="Spotify playlist URL, URI, or ID")
+    parser.add_argument("name", nargs="?",
+                        help="Qobuz playlist name (default: same as Spotify)")
+    parser.add_argument("--dump-config", action="store_true",
+                        help="Print a config file template and exit")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Search tracks on Qobuz but don't create the playlist")
+    args = parser.parse_args()
+
+    if args.dump_config:
+        print(CONFIG_TEMPLATE)
+        sys.exit(0)
+
+    if not args.playlist:
+        parser.print_help()
+        sys.exit(1)
+
+    playlist_id = parse_playlist_id(args.playlist)
+    if not playlist_id:
+        print(f"Cannot parse playlist ID from: {args.playlist}", file=sys.stderr)
+        sys.exit(1)
+
+    cfg = load_config()
+
+    # --- Spotify ---
+    print(f"Authenticating with Spotify...")
+    sp_headers = spotify_auth(cfg["spotify_client_id"], cfg["spotify_client_secret"])
+
+    print(f"Fetching playlist {playlist_id}...")
+    playlist_meta = spotify_get_playlist(sp_headers, playlist_id)
+    playlist_name = args.name or playlist_meta.get("name", "Imported playlist")
+    owner = playlist_meta.get("owner", {}).get("display_name", "?")
+    print(f"Playlist: \"{playlist_name}\" by {owner}")
+
+    tracks = spotify_get_tracks(sp_headers, playlist_id)
+    print(f"Found {len(tracks)} tracks on Spotify.")
+
+    if not tracks:
+        print("Nothing to do.", file=sys.stderr)
+        sys.exit(0)
+
+    # --- Qobuz auth ---
+    print(f"Authenticating with Qobuz...")
+    token = cfg["qobuz_token"]
+    if not token:
+        if cfg["qobuz_email"] and cfg["qobuz_password"]:
+            token = qobuz_login(cfg["qobuz_app_id"],
+                                cfg["qobuz_email"], cfg["qobuz_password"])
+        else:
+            print("No Qobuz auth: provide user_auth_token or email+password in config.",
+                  file=sys.stderr)
+            sys.exit(1)
+
+    qb_headers = qobuz_headers(cfg["qobuz_app_id"], token)
+
+    # --- Search tracks on Qobuz ---
+    print(f"Searching tracks on Qobuz...")
+    found = []       # (spotify_track, qobuz_id)
+    not_found = []   # spotify_track
+
+    for i, track in enumerate(tracks, 1):
+        artist_str = ", ".join(track["artists"])
+        label = f"{artist_str} — {track['name']}"
+
+        qid = qobuz_search_track(
+            qb_headers,
+            isrc=track["isrc"],
+            artist=track["artists"][0] if track["artists"] else "",
+            title=track["name"],
+        )
+
+        if qid:
+            found.append((track, qid))
+            status = "OK"
+        else:
+            not_found.append(track)
+            status = "NOT FOUND"
+
+        print(f"  [{i}/{len(tracks)}] {status}  {label}")
+
+    print()
+    print(f"Found on Qobuz: {len(found)}/{len(tracks)}")
+
+    if not_found:
+        print(f"Not found ({len(not_found)}):")
+        for t in not_found:
+            artist_str = ", ".join(t["artists"])
+            print(f"  - {artist_str} — {t['name']}")
+
+    if not found:
+        print("No tracks to add.", file=sys.stderr)
+        sys.exit(0)
+
+    if args.dry_run:
+        print("\n(dry-run: not creating playlist)")
+        sys.exit(0)
+
+    # --- Create Qobuz playlist and add tracks ---
+    print(f"\nCreating Qobuz playlist \"{playlist_name}\"...")
+    qb_playlist_id = qobuz_create_playlist(qb_headers, playlist_name)
+    print(f"Playlist created (id: {qb_playlist_id})")
+
+    # Add tracks in batches of 50
+    qobuz_ids = [qid for _, qid in found]
+    batch_size = 50
+    for i in range(0, len(qobuz_ids), batch_size):
+        batch = qobuz_ids[i:i + batch_size]
+        qobuz_add_tracks(qb_headers, qb_playlist_id, batch)
+        print(f"  Added tracks {i + 1}-{min(i + batch_size, len(qobuz_ids))}")
+
+    print(f"\nDone! {len(found)} tracks added to \"{playlist_name}\" on Qobuz.")
+    if not_found:
+        print(f"({len(not_found)} tracks were not found on Qobuz)")
+
+
+if __name__ == "__main__":
+    main()
