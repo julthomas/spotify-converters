@@ -1,0 +1,1404 @@
+#!/usr/bin/env python3
+"""Reorder a Spotify playlist into a "journey": a constrained shuffle that
+builds an intensity arc, keeps transitions smooth, and deliberately drops
+into a calm track after a sustained high-intensity streak."""
+
+import sys
+import os
+import re
+import json
+import math
+import time
+import random
+import base64
+import hashlib
+import secrets
+import argparse
+import threading
+import webbrowser
+import configparser
+import urllib.parse
+import http.server
+from pathlib import Path
+
+try:
+    import requests
+except ImportError:
+    print("Error: 'requests' module required. Install with: pip install requests",
+          file=sys.stderr)
+    sys.exit(1)
+
+DEFAULT_CONFIG_PATH = Path.home() / ".config" / "spotify-journey.conf"
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "spotify-journey"
+
+CONFIG_TEMPLATE = """\
+[spotify]
+# From https://developer.spotify.com/dashboard -> your app -> Settings
+client_id =
+client_secret =
+
+# Only needed to write playlists back to Spotify (not for --dry-run).
+# Add this exact URI to your app's "Redirect URIs" in the dashboard.
+# Spotify rejects http://localhost, use the 127.0.0.1 literal.
+redirect_uri = http://127.0.0.1:8888/callback
+"""
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+def load_config(path):
+    if not path.exists():
+        print(f"Config file not found: {path}", file=sys.stderr)
+        print("Run with --dump-config to generate a template.", file=sys.stderr)
+        sys.exit(1)
+
+    cfg = configparser.ConfigParser()
+    cfg.read(path)
+
+    def get(section, key, required=True, default=""):
+        val = cfg.get(section, key, fallback="").strip() or default
+        if required and not val:
+            print(f"Missing config: [{section}] {key} in {path}", file=sys.stderr)
+            sys.exit(1)
+        return val
+
+    return {
+        "client_id":     get("spotify", "client_id"),
+        "client_secret": get("spotify", "client_secret"),
+        "redirect_uri":  get("spotify", "redirect_uri", required=False,
+                             default="http://127.0.0.1:8888/callback"),
+    }
+
+# ---------------------------------------------------------------------------
+# Spotify
+# ---------------------------------------------------------------------------
+
+SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
+SPOTIFY_AUTH_URL  = "https://accounts.spotify.com/authorize"
+SPOTIFY_API       = "https://api.spotify.com/v1"
+SCOPES = "playlist-read-private playlist-modify-private playlist-modify-public"
+
+
+def spotify_auth(client_id, client_secret):
+    """Client Credentials flow -> read-only access to public playlists."""
+    resp = requests.post(SPOTIFY_TOKEN_URL,
+                         data={"grant_type": "client_credentials"},
+                         auth=(client_id, client_secret))
+    resp.raise_for_status()
+    return {"Authorization": f"Bearer {resp.json()['access_token']}"}
+
+
+class _CallbackHandler(http.server.BaseHTTPRequestHandler):
+    result = {}
+
+    def do_GET(self):
+        query = urllib.parse.urlparse(self.path).query
+        params = urllib.parse.parse_qs(query)
+        _CallbackHandler.result = {k: v[0] for k, v in params.items()}
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        ok = "code" in _CallbackHandler.result
+        msg = "Authorized. You can close this tab." if ok else "Authorization failed."
+        self.wfile.write(f"<html><body><h3>{msg}</h3></body></html>".encode())
+
+    def log_message(self, *args):
+        pass
+
+
+def spotify_user_auth(cfg, force_login=False):
+    """Authorization Code flow -> a token that can write playlists.
+
+    The refresh token is cached so the browser dance happens only once.
+    """
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    token_path = CACHE_DIR / "token.json"
+    basic = base64.b64encode(
+        f"{cfg['client_id']}:{cfg['client_secret']}".encode()).decode()
+
+    if token_path.exists() and not force_login:
+        cached = json.loads(token_path.read_text())
+        if cached.get("expires_at", 0) > time.time() + 60:
+            return {"Authorization": f"Bearer {cached['access_token']}"}
+        if cached.get("refresh_token"):
+            resp = requests.post(SPOTIFY_TOKEN_URL,
+                                 data={"grant_type": "refresh_token",
+                                       "refresh_token": cached["refresh_token"]},
+                                 headers={"Authorization": f"Basic {basic}"})
+            if resp.status_code == 200:
+                tok = resp.json()
+                tok.setdefault("refresh_token", cached["refresh_token"])
+                tok["expires_at"] = time.time() + tok.get("expires_in", 3600)
+                token_path.write_text(json.dumps(tok))
+                token_path.chmod(0o600)
+                return {"Authorization": f"Bearer {tok['access_token']}"}
+
+    redirect = cfg["redirect_uri"]
+    parsed = urllib.parse.urlparse(redirect)
+    port = parsed.port or 8888
+    state = secrets.token_urlsafe(16)
+
+    url = SPOTIFY_AUTH_URL + "?" + urllib.parse.urlencode({
+        "client_id": cfg["client_id"],
+        "response_type": "code",
+        "redirect_uri": redirect,
+        "scope": SCOPES,
+        "state": state,
+    })
+
+    try:
+        server = http.server.HTTPServer(("127.0.0.1", port), _CallbackHandler)
+    except OSError as e:
+        print(f"Cannot listen on 127.0.0.1:{port}: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    _CallbackHandler.result = {}
+    threading.Thread(target=server.handle_request, daemon=True).start()
+
+    print("Opening browser for Spotify authorization...")
+    print(f"If nothing opens, visit:\n  {url}")
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+
+    deadline = time.time() + 180
+    while not _CallbackHandler.result and time.time() < deadline:
+        time.sleep(0.3)
+    server.server_close()
+
+    result = _CallbackHandler.result
+    if not result.get("code"):
+        print(f"Authorization failed: {result.get('error', 'timed out')}",
+              file=sys.stderr)
+        print("Check that the redirect URI is registered in your Spotify app "
+              "settings.", file=sys.stderr)
+        sys.exit(1)
+    if result.get("state") != state:
+        print("Authorization failed: state mismatch.", file=sys.stderr)
+        sys.exit(1)
+
+    resp = requests.post(SPOTIFY_TOKEN_URL,
+                         data={"grant_type": "authorization_code",
+                               "code": result["code"],
+                               "redirect_uri": redirect},
+                         headers={"Authorization": f"Basic {basic}"})
+    if resp.status_code != 200:
+        print(f"Token exchange failed: {resp.status_code} {resp.text}",
+              file=sys.stderr)
+        sys.exit(1)
+
+    tok = resp.json()
+    tok["expires_at"] = time.time() + tok.get("expires_in", 3600)
+    token_path.write_text(json.dumps(tok))
+    token_path.chmod(0o600)
+    return {"Authorization": f"Bearer {tok['access_token']}"}
+
+
+def parse_playlist_id(arg):
+    """Extract playlist ID from a URL, URI, or bare ID."""
+    m = re.search(r'playlist[/:]([A-Za-z0-9]+)', arg)
+    if m:
+        return m.group(1)
+    if re.match(r'^[A-Za-z0-9]{10,}$', arg):
+        return arg
+    return None
+
+
+def spotify_get_playlist(headers, playlist_id):
+    resp = requests.get(f"{SPOTIFY_API}/playlists/{playlist_id}",
+                        headers=headers,
+                        params={"fields": "name,description,owner(display_name,id)"})
+    if resp.status_code == 404:
+        print(f"Playlist {playlist_id} not found. If it is private, "
+              "run with --login first.", file=sys.stderr)
+        sys.exit(1)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def spotify_get_tracks(headers, playlist_id):
+    """Fetch all tracks from a playlist (handles pagination)."""
+    tracks = []
+    url = f"{SPOTIFY_API}/playlists/{playlist_id}/tracks"
+    params = {
+        "fields": "items(is_local,track(name,id,uri,artists(name,id),"
+                  "album(name),external_ids,duration_ms)),next",
+        "limit": 100,
+    }
+
+    while url:
+        resp = requests.get(url, headers=headers, params=params)
+        resp.raise_for_status()
+        data = resp.json()
+
+        for item in data.get("items", []):
+            t = item.get("track")
+            if not t or not t.get("name") or item.get("is_local"):
+                continue
+            if not t.get("id") or not t.get("uri", "").startswith("spotify:track:"):
+                continue
+            tracks.append({
+                "id":      t["id"],
+                "uri":     t["uri"],
+                "name":    t["name"],
+                "artists": [a["name"] for a in t.get("artists", [])],
+                "artist_ids": [a["id"] for a in t.get("artists", []) if a.get("id")],
+                "album":   t.get("album", {}).get("name", ""),
+                "isrc":    t.get("external_ids", {}).get("isrc", ""),
+                "duration_ms": t.get("duration_ms", 0),
+            })
+
+        url = data.get("next")
+        params = {}
+
+    return tracks
+
+
+def spotify_me(headers):
+    resp = requests.get(f"{SPOTIFY_API}/me", headers=headers)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def spotify_create_playlist(headers, user_id, name, description):
+    resp = requests.post(f"{SPOTIFY_API}/users/{user_id}/playlists",
+                         headers=headers,
+                         json={"name": name, "public": False,
+                               "description": description})
+    if resp.status_code not in (200, 201):
+        print(f"Failed to create playlist: {resp.status_code} {resp.text}",
+              file=sys.stderr)
+        sys.exit(1)
+    return resp.json()
+
+
+def spotify_add_tracks(headers, playlist_id, uris):
+    for i in range(0, len(uris), 100):
+        batch = uris[i:i + 100]
+        resp = requests.post(f"{SPOTIFY_API}/playlists/{playlist_id}/tracks",
+                             headers=headers, json={"uris": batch})
+        if resp.status_code not in (200, 201):
+            print(f"Failed to add tracks: {resp.status_code} {resp.text}",
+                  file=sys.stderr)
+            sys.exit(1)
+        print(f"  Added tracks {i + 1}-{min(i + 100, len(uris))}")
+
+
+def spotify_replace_tracks(headers, playlist_id, uris):
+    """Replace the whole playlist content with `uris`, in order."""
+    resp = requests.put(f"{SPOTIFY_API}/playlists/{playlist_id}/tracks",
+                        headers=headers, json={"uris": uris[:100]})
+    if resp.status_code not in (200, 201):
+        print(f"Failed to replace tracks: {resp.status_code} {resp.text}",
+              file=sys.stderr)
+        sys.exit(1)
+    if len(uris) > 100:
+        spotify_add_tracks(headers, playlist_id, uris[100:])
+
+# ---------------------------------------------------------------------------
+# Audio features
+#
+# Spotify's /audio-features endpoint returns 403 for apps created after
+# 2024-11-27, so features come from ReccoBeats (same feature set, keyed by
+# Spotify track ID), with Deezer as a partial fallback for tempo/loudness.
+# ---------------------------------------------------------------------------
+
+RECCO_API = "https://api.reccobeats.com/v1"
+DEEZER_API = "https://api.deezer.com"
+FEATURE_KEYS = ("acousticness", "danceability", "energy", "instrumentalness",
+                "key", "liveness", "loudness", "mode", "speechiness",
+                "tempo", "valence")
+
+
+def _get_json(url, params=None, timeout=20, retries=3):
+    for attempt in range(retries):
+        try:
+            resp = requests.get(url, params=params, timeout=timeout)
+        except requests.RequestException:
+            time.sleep(1 + attempt)
+            continue
+        if resp.status_code == 429:
+            time.sleep(float(resp.headers.get("Retry-After", 2)))
+            continue
+        if resp.status_code == 200:
+            try:
+                return resp.json()
+            except ValueError:
+                return None
+        if resp.status_code >= 500:
+            time.sleep(1 + attempt)
+            continue
+        return None
+    return None
+
+
+def load_cache():
+    path = CACHE_DIR / "features.json"
+    if path.exists():
+        try:
+            return json.loads(path.read_text())
+        except ValueError:
+            pass
+    return {}
+
+
+def save_cache(cache):
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    (CACHE_DIR / "features.json").write_text(json.dumps(cache))
+
+
+def reccobeats_features(spotify_ids):
+    """Map Spotify track IDs -> feature dicts, via ReccoBeats (40 ids/call)."""
+    out = {}
+    recco_to_spotify = {}
+
+    for i in range(0, len(spotify_ids), 40):
+        chunk = spotify_ids[i:i + 40]
+        data = _get_json(f"{RECCO_API}/track", {"ids": ",".join(chunk)})
+        for item in (data or {}).get("content", []):
+            href = item.get("href") or ""
+            m = re.search(r'track/([A-Za-z0-9]+)', href)
+            if m and item.get("id"):
+                recco_to_spotify[item["id"]] = m.group(1)
+        time.sleep(0.1)
+
+    recco_ids = list(recco_to_spotify)
+    for i in range(0, len(recco_ids), 40):
+        chunk = recco_ids[i:i + 40]
+        data = _get_json(f"{RECCO_API}/audio-features", {"ids": ",".join(chunk)})
+        for item in (data or {}).get("content", []):
+            sid = recco_to_spotify.get(item.get("id"))
+            if not sid:
+                continue
+            feats = {k: item.get(k) for k in FEATURE_KEYS}
+            if feats.get("energy") is None:
+                continue
+            feats["source"] = "reccobeats"
+            out[sid] = feats
+        time.sleep(0.1)
+
+    return out
+
+
+def _normalize(s):
+    return re.sub(r'[^a-z0-9]', '', (s or "").lower())
+
+
+def reccobeats_search(track):
+    """Recover a track ReccoBeats did not resolve by Spotify ID.
+
+    Their search only accepts a free-text title, so candidates are confirmed
+    against the artist name and duration before being trusted.
+    """
+    data = _get_json(f"{RECCO_API}/track/search",
+                     {"searchText": track["name"], "size": 20})
+    want_artists = {_normalize(a) for a in track["artists"]}
+    for item in (data or {}).get("content", []):
+        if _normalize(item.get("trackTitle")) != _normalize(track["name"]):
+            continue
+        got = {_normalize(a.get("name")) for a in item.get("artists", [])}
+        if not (got & want_artists):
+            continue
+        dur = item.get("durationMs") or 0
+        if track["duration_ms"] and dur and abs(dur - track["duration_ms"]) > 5000:
+            continue
+        return item.get("id")
+    return None
+
+
+def deezer_features(track):
+    """Partial fallback: Deezer exposes bpm and gain (a loudness proxy)."""
+    data = None
+    if track["isrc"]:
+        data = _get_json(f"{DEEZER_API}/track/isrc:{track['isrc']}")
+    if not data or data.get("error") or not data.get("id"):
+        artist = track["artists"][0] if track["artists"] else ""
+        if not artist:
+            return None
+        data = _get_json(f"{DEEZER_API}/search",
+                         {"q": f'artist:"{artist}" track:"{track["name"]}"',
+                          "limit": 1})
+        hits = (data or {}).get("data", [])
+        if not hits:
+            return None
+        data = _get_json(f"{DEEZER_API}/track/{hits[0]['id']}")
+    if not data or data.get("error"):
+        return None
+
+    bpm = data.get("bpm") or 0
+    gain = data.get("gain")
+    if not bpm and gain is None:
+        return None
+    return {"tempo": bpm or None, "loudness": gain, "source": "deezer"}
+
+
+# Last-resort priors, keyed by substrings of Spotify artist genres:
+# (energy, valence, danceability, acousticness). Rough by design - they only
+# have to place a track in the right region of the arc.
+GENRE_PRIORS = {
+    "gabber":      (0.98, 0.45, 0.60, 0.02),
+    "hardstyle":   (0.96, 0.50, 0.62, 0.02),
+    "hardcore":    (0.96, 0.40, 0.55, 0.02),
+    "speedcore":   (0.98, 0.40, 0.55, 0.02),
+    "death metal": (0.95, 0.25, 0.32, 0.02),
+    "black metal": (0.93, 0.20, 0.30, 0.03),
+    "metal":       (0.92, 0.35, 0.38, 0.03),
+    "punk":        (0.90, 0.45, 0.42, 0.05),
+    "drum and bass": (0.90, 0.50, 0.70, 0.03),
+    "breakcore":   (0.93, 0.42, 0.65, 0.03),
+    "dubstep":     (0.90, 0.42, 0.62, 0.03),
+    "rave":        (0.90, 0.55, 0.72, 0.03),
+    "techno":      (0.86, 0.42, 0.75, 0.03),
+    "hyperpop":    (0.85, 0.60, 0.70, 0.05),
+    "trance":      (0.85, 0.55, 0.68, 0.04),
+    "edm":         (0.85, 0.60, 0.70, 0.05),
+    "electro":     (0.82, 0.55, 0.72, 0.05),
+    "grunge":      (0.82, 0.32, 0.42, 0.06),
+    "phonk":       (0.80, 0.35, 0.78, 0.05),
+    "reggaeton":   (0.80, 0.70, 0.82, 0.08),
+    "rock":        (0.80, 0.48, 0.45, 0.08),
+    "disco":       (0.78, 0.80, 0.82, 0.08),
+    "house":       (0.78, 0.60, 0.80, 0.05),
+    "emo":         (0.75, 0.30, 0.45, 0.10),
+    "funk":        (0.75, 0.75, 0.80, 0.10),
+    "garage":      (0.75, 0.50, 0.65, 0.08),
+    "salsa":       (0.75, 0.75, 0.78, 0.20),
+    "trap":        (0.72, 0.40, 0.75, 0.08),
+    "latin":       (0.72, 0.70, 0.75, 0.15),
+    "drill":       (0.70, 0.30, 0.75, 0.06),
+    "afro":        (0.70, 0.70, 0.80, 0.15),
+    "hip hop":     (0.68, 0.50, 0.75, 0.12),
+    "rap":         (0.68, 0.45, 0.75, 0.10),
+    "pop":         (0.68, 0.60, 0.65, 0.15),
+    "alternative": (0.68, 0.45, 0.50, 0.15),
+    "shoegaze":    (0.65, 0.35, 0.40, 0.10),
+    "reggae":      (0.60, 0.70, 0.75, 0.20),
+    "bachata":     (0.60, 0.60, 0.70, 0.25),
+    "boom bap":    (0.60, 0.50, 0.72, 0.18),
+    "indie":       (0.60, 0.48, 0.55, 0.25),
+    "psychedelic": (0.60, 0.45, 0.45, 0.20),
+    "country":     (0.55, 0.55, 0.55, 0.35),
+    "r&b":         (0.55, 0.50, 0.68, 0.20),
+    "soul":        (0.55, 0.55, 0.62, 0.25),
+    "gospel":      (0.55, 0.70, 0.55, 0.30),
+    "dub":         (0.55, 0.55, 0.70, 0.15),
+    "cloud rap":   (0.55, 0.35, 0.70, 0.15),
+    "jazz rap":    (0.50, 0.50, 0.70, 0.25),
+    "blues":       (0.45, 0.42, 0.52, 0.40),
+    "trip hop":    (0.42, 0.32, 0.60, 0.25),
+    "jazz":        (0.40, 0.55, 0.55, 0.45),
+    "folk":        (0.35, 0.45, 0.45, 0.65),
+    "singer-songwriter": (0.35, 0.42, 0.45, 0.60),
+    "downtempo":   (0.35, 0.42, 0.55, 0.30),
+    "chill":       (0.35, 0.45, 0.58, 0.35),
+    "soundtrack":  (0.35, 0.40, 0.30, 0.55),
+    "acoustic":    (0.28, 0.45, 0.42, 0.85),
+    "lo-fi":       (0.25, 0.35, 0.60, 0.45),
+    "lofi":        (0.25, 0.35, 0.60, 0.45),
+    "classical":   (0.20, 0.45, 0.22, 0.90),
+    "piano":       (0.20, 0.45, 0.30, 0.90),
+    "ambient":     (0.15, 0.40, 0.25, 0.60),
+}
+PRIOR_KEYS = ("energy", "valence", "danceability", "acousticness")
+# Features that must stay None when unknown rather than be guessed.
+UNFILLABLE = ("tempo", "key", "mode")
+
+
+def spotify_artist_genres(headers, artist_ids):
+    """Batch-fetch genres per artist (50 per call). Free signal that survives
+    the audio-features deprecation."""
+    genres = {}
+    ids = [a for a in dict.fromkeys(artist_ids) if a]
+    for i in range(0, len(ids), 50):
+        chunk = ids[i:i + 50]
+        resp = requests.get(f"{SPOTIFY_API}/artists", headers=headers,
+                            params={"ids": ",".join(chunk)})
+        if resp.status_code != 200:
+            continue
+        for a in resp.json().get("artists", []):
+            if a:
+                genres[a["id"]] = a.get("genres", [])
+    return genres
+
+
+def genre_prior(genres):
+    """Average the priors of every genre keyword that matches."""
+    hits = []
+    for g in genres:
+        g = g.lower()
+        for keyword, prior in GENRE_PRIORS.items():
+            if keyword in g:
+                hits.append(prior)
+    if not hits:
+        return None
+    return {k: sum(h[j] for h in hits) / len(hits)
+            for j, k in enumerate(PRIOR_KEYS)}
+
+
+def _jitter(track_id, key, amount):
+    """Stable pseudo-random offset, so estimated tracks don't collapse onto
+    one identical point (which would make the sequencing meaningless)."""
+    h = hashlib.sha1(f"{track_id}:{key}".encode()).digest()
+    return (int.from_bytes(h[:4], "big") / 0xFFFFFFFF - 0.5) * 2 * amount
+
+
+def fetch_features(tracks, headers, use_cache=True, verbose=False):
+    """Resolve audio features for every track, filling gaps with estimates.
+
+    Order of preference: ReccoBeats by Spotify ID, ReccoBeats by title search,
+    Deezer (tempo/loudness only), then genre priors.
+    """
+    cache = load_cache() if use_cache else {}
+    missing = [t for t in tracks if t["id"] not in cache]
+
+    if missing:
+        print(f"Fetching audio features for {len(missing)} tracks "
+              f"({len(tracks) - len(missing)} cached)...")
+        cache.update(reccobeats_features([t["id"] for t in missing]))
+
+        gap = [t for t in tracks if t["id"] not in cache]
+        if gap:
+            print(f"  {len(gap)} unresolved by ID, searching ReccoBeats by title...")
+            recovered = {}
+            for t in gap:
+                rid = reccobeats_search(t)
+                if rid:
+                    recovered[rid] = t["id"]
+                time.sleep(0.05)
+            recco_ids = list(recovered)
+            for i in range(0, len(recco_ids), 40):
+                chunk = recco_ids[i:i + 40]
+                data = _get_json(f"{RECCO_API}/audio-features",
+                                 {"ids": ",".join(chunk)})
+                for item in (data or {}).get("content", []):
+                    sid = recovered.get(item.get("id"))
+                    if not sid or item.get("energy") is None:
+                        continue
+                    feats = {k: item.get(k) for k in FEATURE_KEYS}
+                    feats["source"] = "reccobeats-search"
+                    cache[sid] = feats
+                time.sleep(0.1)
+
+        gap = [t for t in tracks if t["id"] not in cache]
+        if gap:
+            print(f"  {len(gap)} still missing, trying Deezer for tempo...")
+            for t in gap:
+                feats = deezer_features(t)
+                if feats:
+                    cache[t["id"]] = feats
+                time.sleep(0.05)
+        if use_cache:
+            save_cache(cache)
+    else:
+        print(f"Audio features: all {len(tracks)} tracks cached.")
+
+    for t in tracks:
+        t["feat"] = dict(cache.get(t["id"]) or {})
+
+    incomplete = [t for t in tracks
+                  if any(t["feat"].get(k) is None for k in PRIOR_KEYS)]
+    genres = {}
+    if incomplete:
+        genres = spotify_artist_genres(
+            headers, [a for t in incomplete for a in t["artist_ids"]])
+
+    # Peers: an artist's own resolved tracks are a far better guess than any
+    # global default.
+    by_artist = {}
+    for t in tracks:
+        if str(t["feat"].get("source", "")).startswith("reccobeats") \
+                and t["artist_ids"]:
+            for aid in t["artist_ids"]:
+                by_artist.setdefault(aid, []).append(t["feat"])
+
+    known = [t["feat"] for t in tracks
+             if str(t["feat"].get("source", "")).startswith("reccobeats")]
+
+    def median(vals):
+        vals = sorted(v for v in vals if v is not None)
+        return vals[len(vals) // 2] if vals else None
+
+    defaults = {k: median([f.get(k) for f in known]) for k in FEATURE_KEYS} \
+        if known else {}
+    fallback = {"energy": 0.55, "valence": 0.45, "danceability": 0.55,
+                "acousticness": 0.2, "instrumentalness": 0.05,
+                "speechiness": 0.08, "liveness": 0.15, "loudness": -8.0,
+                "tempo": 110.0, "key": -1, "mode": 1}
+
+    stats = {"exact": 0, "matched": 0, "partial": 0, "estimated": 0}
+    for t in tracks:
+        f = t["feat"]
+        source = f.get("source")
+        if source == "reccobeats":
+            t["confidence"] = 1.0
+            stats["exact"] += 1
+        elif source == "reccobeats-search":
+            t["confidence"] = 0.85
+            stats["matched"] += 1
+        elif source == "deezer":
+            t["confidence"] = 0.5
+            stats["partial"] += 1
+        else:
+            t["confidence"] = 0.3
+            stats["estimated"] += 1
+
+        prior = None
+        if any(f.get(k) is None for k in PRIOR_KEYS):
+            track_genres = [g for aid in t["artist_ids"]
+                            for g in genres.get(aid, [])]
+            prior = genre_prior(track_genres)
+            if prior is None and t["confidence"] < 0.5:
+                t["confidence"] = 0.2
+
+            # A known Deezer gain is real evidence about loudness/energy.
+            if prior and f.get("loudness") is not None:
+                loud_energy = clamp((f["loudness"] + 14) / 12)
+                prior["energy"] = 0.55 * prior["energy"] + 0.45 * loud_energy
+
+        peers = [p for aid in t["artist_ids"] for p in by_artist.get(aid, [])]
+        for k in FEATURE_KEYS:
+            if f.get(k) is not None:
+                continue
+            if k in UNFILLABLE:
+                # Inventing a tempo or a key is worse than admitting ignorance:
+                # a median-filled 138 BPM would make every unknown track look
+                # perfectly beat-matched with every other one.
+                f[k] = None
+                continue
+            val = median([p.get(k) for p in peers]) if peers else None
+            if val is None and prior and k in PRIOR_KEYS:
+                val = clamp(prior[k] + _jitter(t["id"], k, 0.07))
+            if val is None:
+                val = defaults.get(k)
+                if val is not None and k in PRIOR_KEYS:
+                    val = clamp(val + _jitter(t["id"], k, 0.10))
+            if val is None:
+                val = fallback[k]
+            f[k] = val
+
+    reliable = stats["exact"] + stats["matched"]
+    print(f"Feature sources: {stats['exact']} exact, {stats['matched']} matched, "
+          f"{stats['partial']} partial, {stats['estimated']} estimated.")
+    if reliable < 0.5 * len(tracks):
+        print(f"  Warning: only {reliable}/{len(tracks)} tracks have real audio "
+              "features; the journey will be largely guesswork.", file=sys.stderr)
+    return stats
+
+# ---------------------------------------------------------------------------
+# Derived musical axes
+# ---------------------------------------------------------------------------
+
+def clamp(x, lo=0.0, hi=1.0):
+    return max(lo, min(hi, x))
+
+
+def norm_tempo(bpm):
+    """Fold tempo into 60-180 BPM, then scale to 0..1."""
+    if not bpm or bpm <= 0:
+        return 0.4
+    while bpm > 180:
+        bpm /= 2
+    while bpm < 60:
+        bpm *= 2
+    return clamp((bpm - 60) / 120)
+
+
+def norm_loudness(db):
+    if db is None:
+        return 0.6
+    return clamp((db + 30) / 30)
+
+
+def camelot(key, mode):
+    """Spotify pitch class + mode -> Camelot wheel position, for harmonic mixing."""
+    if key is None or key < 0 or key > 11:
+        return None
+    key = int(key)
+    if mode == 1:
+        return (((key * 7 + 7) % 12) + 1, "B")
+    return (((key * 7 + 4) % 12) + 1, "A")
+
+
+def camelot_distance(a, b):
+    """0 = compatible mix, 1 = clash. Cheap approximation of the wheel rules."""
+    if a is None or b is None:
+        return 0.3
+    na, la = a
+    nb, lb = b
+    if a == b:
+        return 0.0
+    step = min((na - nb) % 12, (nb - na) % 12)
+    if la == lb:
+        return 0.0 if step <= 1 else min(1.0, 0.25 * step)
+    if na == nb:
+        return 0.1          # relative major/minor
+    return min(1.0, 0.4 + 0.2 * step)
+
+
+def derive(track):
+    """Compute the axes the sequencer reasons about."""
+    f = track["feat"]
+    energy = clamp(f["energy"])
+    dance = clamp(f["danceability"])
+    tempo_n = norm_tempo(f["tempo"])
+    loud_n = norm_loudness(f["loudness"])
+    valence = clamp(f["valence"])
+    acoustic = clamp(f["acousticness"])
+    speech = clamp(f["speechiness"])
+
+    # "How hard the track hits" - the axis the journey arc is drawn on.
+    intensity = clamp(0.50 * energy + 0.20 * loud_n + 0.20 * dance + 0.10 * tempo_n)
+
+    track["intensity"] = intensity
+    track["valence"] = valence
+    track["acoustic"] = acoustic
+    track["tempo"] = f["tempo"] or 0
+    track["camelot"] = camelot(f["key"], f["mode"]) if f["key"] is not None else None
+    track["speech"] = speech
+
+    track["energy"] = energy
+    return track
+
+
+def percentile(values, q):
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    pos = q * (len(ordered) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(ordered) - 1, lo + 1)
+    return ordered[lo] + (pos - lo) * (ordered[hi] - ordered[lo])
+
+
+def calibrate(tracks):
+    """Rescale intensity and valence onto the playlist's own range.
+
+    A playlist that lives entirely between 0.70 and 0.90 intensity still has
+    a loudest and a quietest track; without this the absolute arc is
+    unreachable, every ordering costs the same, and the shuffle goes flat.
+    """
+    def stretch(key, out_key):
+        vals = [t[key] for t in tracks]
+        lo, hi = percentile(vals, 0.05), percentile(vals, 0.95)
+        span = hi - lo
+        for t in tracks:
+            if span < 0.08:
+                # Genuinely uniform playlist: keep the absolute value, there
+                # is no contrast to recover.
+                t[out_key] = clamp(t[key])
+            else:
+                t[out_key] = clamp((t[key] - lo) / span)
+        return lo, hi
+
+    span_i = stretch("intensity", "level")
+    stretch("valence", "mood")
+
+    for t in tracks:
+        # How good this track is as a landing pad after a heavy streak: calm,
+        # and better still if it is acoustic, melancholic, or laid-back rap.
+        calm = 1.0 - t["level"]
+        melancholy = (1.0 - t["mood"]) * calm
+        chill_rap = 1.0 if (t["speech"] > 0.22 and t["energy"] < 0.65
+                            and t["valence"] < 0.55) else 0.0
+        t["rest_quality"] = clamp(0.55 * calm + 0.25 * melancholy
+                                  + 0.12 * t["acoustic"] + 0.18 * chill_rap)
+    return span_i
+
+# ---------------------------------------------------------------------------
+# The journey arc
+# ---------------------------------------------------------------------------
+
+def interpolate(points, n):
+    """Piecewise-linear resample of (position, value) control points."""
+    points = sorted(points)
+    out = []
+    for i in range(n):
+        t = i / (n - 1) if n > 1 else 0.0
+        for j in range(len(points) - 1):
+            x0, y0 = points[j]
+            x1, y1 = points[j + 1]
+            if x0 <= t <= x1:
+                r = 0.0 if x1 == x0 else (t - x0) / (x1 - x0)
+                # Smoothstep between control points: no sharp corners in the arc.
+                r = r * r * (3 - 2 * r)
+                out.append(y0 + r * (y1 - y0))
+                break
+        else:
+            out.append(points[-1][1])
+    return out
+
+
+def build_arc(n, profile, peaks, rng, land=True):
+    """Target intensity + valence curves, one value per slot.
+
+    Valleys alternate between "melancholic" and "warm" so the rest points do
+    not all feel the same.
+    """
+    if peaks is None:
+        peaks = max(1, min(6, round(n / 16)))
+
+    pts = []
+    valleys = []
+
+    # Control points span the full 0..1 range: the arc is matched against
+    # playlist-relative levels, so a target that never asks for the quietest
+    # or loudest track leaves part of the material unusable.
+    if profile == "ascent":
+        pts = [(0.0, 0.06), (0.18, 0.22), (0.42, 0.48), (0.62, 0.66),
+               (0.80, 0.88), (0.92, 0.98), (1.0, 0.45)]
+        valleys = [0.55]
+    elif profile == "sunset":
+        pts = [(0.0, 0.85), (0.12, 0.96), (0.30, 0.60), (0.48, 0.74),
+               (0.66, 0.42), (0.82, 0.24), (0.93, 0.12), (1.0, 0.04)]
+        valleys = [0.36, 0.74]
+    else:  # "wave" (default) and "rollercoaster"
+        if profile == "rollercoaster":
+            peaks = max(2, peaks + 2)
+        pts.append((0.0, 0.38))
+        for p in range(peaks):
+            centre = (p + 1) / (peaks + 1)
+            # Peaks grow through the set; the climax sits near the last one.
+            height = 0.66 + 0.28 * ((p + 1) / peaks) ** 0.8
+            depth = 0.30 - 0.06 * (p / max(1, peaks - 1)) if peaks > 1 else 0.28
+            if profile == "rollercoaster":
+                depth -= 0.06
+            pts.append((max(0.02, centre - 0.09), clamp(height * 0.80, 0.1, 0.98)))
+            pts.append((centre, clamp(height, 0.1, 0.98)))
+            valley = centre + 0.5 / (peaks + 1)
+            if valley < 0.92:
+                pts.append((valley, clamp(depth, 0.08, 0.9)))
+                valleys.append(valley)
+        pts.append((1.0, 0.20))
+
+    if not land:
+        # A pinned calm closer only lands as a rupture if what precedes it is
+        # still loud, so the arc holds its height instead of winding down.
+        pts = [(x, y) for x, y in pts if x < 0.86]
+        pts += [(0.93, 0.88), (1.0, 0.96)]
+        valleys = [v for v in valleys if v < 0.86]
+
+    # Small per-seed jitter so two runs of the same profile differ.
+    pts = [(x, clamp(y + rng.uniform(-0.03, 0.03), 0.05, 0.98)) for x, y in pts]
+    target_i = interpolate(pts, n)
+
+    # Valence target: neutral by default, pushed dark or warm in the valleys.
+    vpts = [(0.0, 0.50)]
+    for idx, v in enumerate(sorted(valleys)):
+        vpts.append((clamp(v - 0.10, 0.01, 0.99), 0.52))
+        vpts.append((v, 0.24 if idx % 2 == 0 else 0.68))
+        vpts.append((clamp(v + 0.10, 0.01, 0.99), 0.52))
+    vpts.append((1.0, 0.38))
+    target_v = interpolate(vpts, n)
+
+    return target_i, target_v
+
+# ---------------------------------------------------------------------------
+# Sequencer
+# ---------------------------------------------------------------------------
+
+class Sequencer:
+    """Orders tracks to follow the arc while keeping transitions musical.
+
+    The "heat" accumulator is what encodes the user-facing rule: it rises on
+    hard-hitting tracks and drains on calm ones, and once it is high a big
+    drop in intensity stops being a penalty and becomes a reward.
+    """
+
+    # Heat rises on hard-hitting tracks and drains on calm ones. The
+    # thresholds are tuned so a break is only earned after roughly three
+    # sustained tracks, and so taking one resets the debt: without that, a
+    # single loud track re-authorises a break and the arc turns into a
+    # sawtooth instead of a journey.
+    HEAT_REF = 0.55      # level above which heat accumulates
+    HEAT_DECAY = 0.78
+    HEAT_HOT = 0.75      # heat above this authorises (and rewards) a break
+
+    def __init__(self, tracks, target_i, target_v, params,
+                 head=None, tail=None):
+        self.T = tracks
+        self.ti = target_i
+        self.tv = target_v
+        self.p = params
+        self.n = len(tracks)
+        # Pinned first/last tracks kept out of the pool but still costed, so
+        # the sequence flows out of the opener and into the closer.
+        self.head = head
+        self.tail = tail
+
+    # -- heat ---------------------------------------------------------------
+
+    def next_heat(self, heat, t):
+        return max(0.0, heat * self.HEAT_DECAY + (t["level"] - self.HEAT_REF))
+
+    # -- costs --------------------------------------------------------------
+
+    def transition(self, a, b, heat):
+        p = self.p
+        di = b["level"] - a["level"]
+        cost = 0.0
+
+        if di < 0 and heat > self.HEAT_HOT:
+            # Earned break: the bigger the drop and the better the landing
+            # track works as a rest, the stronger the reward.
+            drop = min(-di, 0.7)
+            hotness = min((heat - self.HEAT_HOT) / 0.6, 1.0)
+            cost -= p["drop"] * drop * hotness * (0.5 + b["rest_quality"])
+        else:
+            # Otherwise, stay smooth: only deviations beyond a tolerance hurt.
+            excess = max(0.0, abs(di) - p["tolerance"])
+            cost += p["smooth"] * excess ** 2
+            if di > 0 and heat < 0.08 and di > 0.40:
+                # Coming out of a rest, climb back rather than slam.
+                cost += p["relaunch"] * (di - 0.40)
+
+        # Beat-matching: reward tempos that line up, including half/double time.
+        ta, tb = a["tempo"], b["tempo"]
+        if ta and tb:
+            gap = min(abs(ta * r - tb) / max(tb, 1)
+                      for r in (1, 2, 0.5, 1.5, 2 / 3, 0.75, 4 / 3))
+            cost += p["tempo"] * min(gap, 0.4)
+
+        cost += p["key"] * camelot_distance(a["camelot"], b["camelot"])
+
+        # Texture: don't jump from a wall of synths to solo guitar unless the
+        # drop rule above already justified it.
+        cost += p["texture"] * max(0.0, abs(a["acoustic"] - b["acoustic"]) - 0.45)
+        return cost
+
+    def repeat_penalty(self, order, i):
+        p = self.p
+        t = self.T[order[i]]
+        cost = 0.0
+        window = min(i, p["artist_window"])
+        for back in range(1, window + 1):
+            prev = self.T[order[i - back]]
+            weight = (p["artist_window"] - back + 1) / p["artist_window"]
+            if set(t["artist_ids"]) & set(prev["artist_ids"]):
+                cost += p["artist"] * weight
+            elif t["album"] and t["album"] == prev["album"]:
+                cost += p["artist"] * 0.4 * weight
+        return cost
+
+    def slot_cost(self, idx, i, prev, heat, order=None):
+        t = self.T[idx]
+        p = self.p
+        conf = t["confidence"]
+        cost = p["arc"] * conf * (t["level"] - self.ti[i]) ** 2
+        cost += p["valence"] * conf * (t["mood"] - self.tv[i]) ** 2
+        if prev is not None:
+            cost += self.transition(prev, t, heat)
+        if order:
+            cost += self.repeat_penalty(order + [idx], len(order))
+        return cost
+
+    def total_cost(self, order):
+        cost = 0.0
+        heat = 0.0
+        prev = self.head
+        if prev is not None:
+            heat = self.next_heat(0.0, prev)
+        for i, idx in enumerate(order):
+            t = self.T[idx]
+            conf = t["confidence"]
+            cost += self.p["arc"] * conf * (t["level"] - self.ti[i]) ** 2
+            cost += self.p["valence"] * conf * (t["mood"] - self.tv[i]) ** 2
+            if prev is not None:
+                cost += self.transition(prev, t, heat)
+            cost += self.repeat_penalty(order, i)
+            heat = self.next_heat(heat, t)
+            prev = t
+        if self.tail is not None and prev is not None:
+            # The closer is judged by the same rule as any other track: after
+            # a sustained loud run, dropping into it is rewarded.
+            cost += self.transition(prev, self.tail, heat)
+        return cost
+
+    # -- construction -------------------------------------------------------
+
+    def greedy(self, rng):
+        """Randomised greedy: at each slot, softmax-sample among the best fits."""
+        remaining = set(range(self.n))
+        order = []
+        heat = 0.0
+        prev = self.head
+        if prev is not None:
+            heat = self.next_heat(0.0, prev)
+
+        for i in range(self.n):
+            scored = [(self.slot_cost(idx, i, prev, heat, order), idx)
+                      for idx in remaining]
+            scored.sort(key=lambda x: x[0])
+            top = scored[:max(1, min(len(scored), self.p["topk"]))]
+
+            best = top[0][0]
+            temp = max(1e-6, self.p["temperature"])
+            weights = [math.exp(-(c - best) / temp) for c, _ in top]
+            total = sum(weights)
+            r = rng.random() * total
+            pick = top[-1][1]
+            acc = 0.0
+            for (c, idx), w in zip(top, weights):
+                acc += w
+                if r <= acc:
+                    pick = idx
+                    break
+
+            order.append(pick)
+            remaining.discard(pick)
+            prev = self.T[pick]
+            heat = self.next_heat(heat, prev)
+
+        return order
+
+    def anneal(self, order, rng, iterations, progress=False):
+        """Polish the sequence with simulated annealing."""
+        best = list(order)
+        best_cost = self.total_cost(best)
+        cur, cur_cost = list(best), best_cost
+        t0, t1 = 0.35, 0.005
+        tick = max(1, iterations // 20)
+
+        for step in range(iterations):
+            if progress and step % tick == 0:
+                pct = 100 * step // iterations
+                print(f"\r  refining... {pct:>3}%", end="", file=sys.stderr,
+                      flush=True)
+            temp = t0 * (t1 / t0) ** (step / max(1, iterations - 1))
+            cand = list(cur)
+            move = rng.random()
+            if move < 0.55:
+                i, j = rng.randrange(self.n), rng.randrange(self.n)
+                cand[i], cand[j] = cand[j], cand[i]
+            elif move < 0.85:
+                i = rng.randrange(self.n)
+                j = rng.randrange(self.n)
+                cand.insert(j, cand.pop(i))
+            else:
+                i = rng.randrange(self.n)
+                j = min(self.n, i + rng.randint(2, 6))
+                cand[i:j] = reversed(cand[i:j])
+
+            cand_cost = self.total_cost(cand)
+            delta = cand_cost - cur_cost
+            if delta < 0 or rng.random() < math.exp(-delta / max(temp, 1e-9)):
+                cur, cur_cost = cand, cand_cost
+                if cur_cost < best_cost:
+                    best, best_cost = list(cur), cur_cost
+
+        if progress:
+            print("\r" + " " * 24 + "\r", end="", file=sys.stderr, flush=True)
+        return best, best_cost
+
+# ---------------------------------------------------------------------------
+# Display
+# ---------------------------------------------------------------------------
+
+BLOCKS = "▁▂▃▄▅▆▇█"
+
+
+def spark(value):
+    return BLOCKS[min(len(BLOCKS) - 1, max(0, int(value * len(BLOCKS))))]
+
+
+def fmt_duration(ms):
+    s = ms // 1000
+    return f"{s // 60}:{s % 60:02d}"
+
+
+def print_journey(seq, target_i, pinned, verbose):
+    print()
+    print("Journey map (▁ calm → █ intense)")
+    width = 72
+    for start in range(0, len(seq), width):
+        chunk = seq[start:start + width]
+        idx_line = "".join(spark(t["level"]) for t in chunk)
+        tgt_line = "".join(spark(target_i[start + i]) for i in range(len(chunk)))
+        print(f"  actual {start + 1:>4} │{idx_line}")
+        print(f"  target      │{tgt_line}")
+        print()
+
+    print(f"{'#':>4}  {'level':<12} {'val':>4} {'bpm':>5} {'key':>4}  track")
+    print("  " + "─" * 92)
+
+    prev = None
+    heat = 0.0
+    for i, t in enumerate(seq, 1):
+        filled = int(round(t["level"] * 8))
+        bar = "█" * filled + "░" * (8 - filled)
+
+        marker = "  "
+        if prev is not None:
+            di = t["level"] - prev["level"]
+            if di <= -0.28 and heat > Sequencer.HEAT_HOT:
+                marker = "▼▼"      # earned break
+            elif di <= -0.15:
+                marker = " ▼"
+            elif di >= 0.18:
+                marker = " ▲"
+
+        cam = t["camelot"]
+        cam_s = f"{cam[0]}{cam[1]}" if cam else "—"
+        artist = ", ".join(t["artists"][:2])
+        title = f"{artist} — {t['name']}"
+        if len(title) > 58:
+            title = title[:57] + "…"
+
+        note = ""
+        if i - 1 in pinned:
+            note = "  ← kept"
+            marker = "▼▼" if marker == "▼▼" else marker
+        elif marker == "▼▼":
+            note = "  ← breather"
+        elif t["confidence"] < 0.5:
+            note = "  (est.)"
+
+        bpm_s = str(int(t["tempo"])) if t["tempo"] else "—"
+        print(f"{i:>4}  {bar} {marker} {t['valence']:>4.2f} "
+              f"{bpm_s:>5} {cam_s:>4}  {title}{note}")
+
+        heat = max(0.0, heat * Sequencer.HEAT_DECAY
+                   + (t["level"] - Sequencer.HEAT_REF))
+        prev = t
+    print()
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+PROFILES = ("wave", "ascent", "sunset", "rollercoaster")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Shuffle a Spotify playlist into a smooth-flowing journey",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""\
+profiles:
+  wave           build, breathe, build higher, land soft   (default)
+  ascent         one long climb to a late climax
+  sunset         start hot, wind down
+  rollercoaster  more peaks, deeper valleys
+
+examples:
+  spotify-journey https://open.spotify.com/playlist/37i9dQ... --dry-run
+  spotify-journey 37i9dQ... -o "Road trip" --arc ascent --seed 7
+  spotify-journey 37i9dQ... --in-place --drama 1.5
+""")
+    parser.add_argument("playlist", nargs="?",
+                        help="Spotify playlist URL, URI, or ID")
+    parser.add_argument("-o", "--name",
+                        help="Name of the new playlist "
+                             "(default: \"<original> (journey)\")")
+    parser.add_argument("-c", "--config", type=Path, default=DEFAULT_CONFIG_PATH,
+                        help=f"Path to config file (default: {DEFAULT_CONFIG_PATH})")
+    parser.add_argument("--dump-config", action="store_true",
+                        help="Print a config file template and exit")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Compute and display the order, write nothing")
+    parser.add_argument("--in-place", action="store_true",
+                        help="Reorder the source playlist instead of creating "
+                             "a new one (a backup of the original order is saved)")
+    parser.add_argument("--login", action="store_true",
+                        help="Force re-authorization with Spotify")
+    parser.add_argument("--arc", choices=PROFILES, default="wave",
+                        help="Shape of the journey (default: wave)")
+    parser.add_argument("--keep-first", action="store_true",
+                        help="Pin the playlist's current first track as the "
+                             "opener and shuffle only the rest")
+    parser.add_argument("--keep-last", action="store_true",
+                        help="Pin the playlist's current last track as the "
+                             "closer; the arc then stays high to its end so "
+                             "the closer lands as a rupture")
+    parser.add_argument("--peaks", type=int,
+                        help="Number of peaks (default: one per ~16 tracks)")
+    parser.add_argument("--seed", type=int,
+                        help="Random seed; same seed = same journey")
+    parser.add_argument("--smoothness", type=float, default=1.0,
+                        help="How much abrupt transitions are punished "
+                             "(default: 1.0)")
+    parser.add_argument("--drama", type=float, default=1.0,
+                        help="How strongly to reward a break after a heavy "
+                             "streak (default: 1.0)")
+    parser.add_argument("--variety", type=float, default=1.0,
+                        help="Randomness of the shuffle (default: 1.0)")
+    parser.add_argument("--no-cache", action="store_true",
+                        help="Ignore the local audio-feature cache")
+    parser.add_argument("--iterations", type=int,
+                        help="Simulated annealing steps (default: scaled to size)")
+    parser.add_argument("--restarts", type=int,
+                        help="Independent attempts, best one wins "
+                             "(default: 5 for small playlists)")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args()
+
+    if args.dump_config:
+        print(CONFIG_TEMPLATE)
+        sys.exit(0)
+
+    if not args.playlist:
+        parser.print_help()
+        sys.exit(1)
+
+    playlist_id = parse_playlist_id(args.playlist)
+    if not playlist_id:
+        print(f"Cannot parse playlist ID from: {args.playlist}", file=sys.stderr)
+        sys.exit(1)
+
+    cfg = load_config(args.config)
+
+    seed = args.seed if args.seed is not None else random.randrange(1 << 30)
+    rng = random.Random(seed)
+
+    # --- Spotify: user auth when writing, client credentials for a dry run ---
+    writing = not args.dry_run
+    if writing or args.login:
+        headers = spotify_user_auth(cfg, force_login=args.login)
+        me = spotify_me(headers)
+        print(f"Logged in to Spotify as: {me.get('display_name') or me['id']}")
+    else:
+        print("Authenticating with Spotify...")
+        headers = spotify_auth(cfg["client_id"], cfg["client_secret"])
+        me = None
+
+    print(f"Fetching playlist {playlist_id}...")
+    meta = spotify_get_playlist(headers, playlist_id)
+    source_name = meta.get("name", "Playlist")
+    owner = meta.get("owner", {}).get("display_name", "?")
+    print(f"Playlist: \"{source_name}\" by {owner}")
+
+    tracks = spotify_get_tracks(headers, playlist_id)
+    print(f"Found {len(tracks)} playable tracks.")
+    if len(tracks) < 2:
+        print("Not enough tracks to sequence.", file=sys.stderr)
+        sys.exit(1)
+
+    # --- Features ---
+    fetch_features(tracks, headers, use_cache=not args.no_cache,
+                   verbose=args.verbose)
+    for t in tracks:
+        derive(t)
+    lo, hi = calibrate(tracks)
+    if hi - lo < 0.08:
+        print("Note: this playlist is very uniform in intensity; there is "
+              "little contrast to build a journey from.")
+
+    # --- Pinned ends ---
+    head = tracks[0] if args.keep_first else None
+    tail = tracks[-1] if args.keep_last else None
+    pool = [t for t in tracks if t is not head and t is not tail]
+    if not pool:
+        print("Nothing left to shuffle once the pinned tracks are removed.",
+              file=sys.stderr)
+        sys.exit(1)
+    if head:
+        print(f"Keeping opener: {', '.join(head['artists'][:2])} — {head['name']}")
+    if tail:
+        print(f"Keeping closer: {', '.join(tail['artists'][:2])} — {tail['name']}")
+
+    # --- Arc ---
+    n = len(pool)
+    target_i, target_v = build_arc(n, args.arc, args.peaks, rng,
+                                   land=tail is None)
+
+    params = {
+        "arc":       1.00,
+        "valence":   0.35,
+        "smooth":    3.20 * args.smoothness,
+        "tolerance": 0.13,
+        "drop":      1.30 * args.drama,
+        "relaunch":  1.10 * args.smoothness,
+        "tempo":     0.55,
+        "key":       0.22,
+        "texture":   0.60,
+        "artist":    2.50,
+        "artist_window": 5,
+        "topk":      max(3, int(6 * args.variety)),
+        "temperature": max(0.01, 0.09 * args.variety),
+    }
+
+    seq = Sequencer(pool, target_i, target_v, params, head=head, tail=tail)
+    print(f"Sequencing {n} tracks (arc: {args.arc}, seed: {seed})...")
+
+    # Measured: the arc fit keeps improving up to ~20k steps on a 40-track set
+    # and plateaus after. Several independent restarts beat one longer run,
+    # and on playlists of a few dozen tracks they cost seconds.
+    iterations = args.iterations if args.iterations is not None \
+        else min(60000, 20000 + 200 * n)
+    if args.restarts:
+        restarts = args.restarts
+    else:
+        restarts = 5 if n <= 40 else 3 if n <= 100 else 2 if n <= 200 else 1
+
+    order, cost = None, float("inf")
+    for attempt in range(1, restarts + 1):
+        cand = seq.greedy(rng)
+        cand, cand_cost = seq.anneal(cand, rng, iterations,
+                                     progress=sys.stderr.isatty())
+        marker = ""
+        if cand_cost < cost:
+            order, cost = cand, cand_cost
+            marker = " (best)"
+        if restarts > 1:
+            print(f"  attempt {attempt}/{restarts}: cost {cand_cost:.2f}{marker}")
+    print(f"Done ({restarts}×{iterations} refinement steps, cost {cost:.2f}).")
+
+    ordered = [pool[i] for i in order]
+    display_target = list(target_i)
+    pinned = set()
+    if head:
+        ordered.insert(0, head)
+        display_target.insert(0, head["level"])   # fixed, never targeted
+        pinned.add(0)
+    if tail:
+        ordered.append(tail)
+        display_target.append(tail["level"])
+        pinned.add(len(ordered) - 1)
+
+    print_journey(ordered, display_target, pinned, args.verbose)
+
+    breaks = 0
+    heat = 0.0
+    for i in range(1, len(ordered)):
+        heat = max(0.0, heat * Sequencer.HEAT_DECAY
+                   + (ordered[i - 1]["level"] - Sequencer.HEAT_REF))
+        if ordered[i]["level"] - ordered[i - 1]["level"] <= -0.28 \
+                and heat > Sequencer.HEAT_HOT:
+            breaks += 1
+    total_ms = sum(t["duration_ms"] for t in ordered)
+    print(f"{len(ordered)} tracks, {fmt_duration(total_ms)} total, "
+          f"{breaks} earned breathers.")
+    print(f"Reproduce this exact order with: --seed {seed} --arc {args.arc}")
+
+    if args.dry_run:
+        print("\n(dry-run: nothing written to Spotify)")
+        return
+
+    uris = [t["uri"] for t in ordered]
+
+    if args.in_place:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        backup = CACHE_DIR / f"backup-{playlist_id}-{int(time.time())}.json"
+        backup.write_text(json.dumps({
+            "playlist_id": playlist_id,
+            "name": source_name,
+            "uris": [t["uri"] for t in tracks],
+        }, indent=1))
+        print(f"\nOriginal order backed up to {backup}")
+        print(f"Reordering \"{source_name}\" in place...")
+        spotify_replace_tracks(headers, playlist_id, uris)
+        print(f"Done! \"{source_name}\" reordered as a journey.")
+    else:
+        name = args.name or f"{source_name} (journey)"
+        desc = (f"Journey shuffle of \"{source_name}\" · arc {args.arc} · "
+                f"seed {seed}")
+        print(f"\nCreating playlist \"{name}\"...")
+        created = spotify_create_playlist(headers, me["id"], name, desc)
+        spotify_add_tracks(headers, created["id"], uris)
+        print(f"Done! {len(uris)} tracks added.")
+        print(created.get("external_urls", {}).get("spotify", ""))
+
+
+if __name__ == "__main__":
+    main()
