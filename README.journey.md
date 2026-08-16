@@ -146,6 +146,103 @@ Reproduce this exact order with: --seed 812345 --arc wave
 - **—** in the bpm or key column means the value is genuinely unknown; it is
   never invented, so those tracks simply skip the tempo and key rules.
 
+## How the ordering is scored
+
+The sequencer assigns a **cost** to every candidate ordering and searches for
+the lowest one. Each criterion is one term of that sum, and they fall into
+three families.
+
+| Criterion | Weight | Kind | What it looks at |
+| --- | --- | --- | --- |
+| `smooth` | 3.20 | pair | intensity gap between two consecutive tracks |
+| `artist` | 2.50 | window | artist/album repetition across 5 tracks |
+| `drop` | −1.30 | pair | **bonus** for a break after a heavy streak |
+| `relaunch` | 1.10 | pair | climbing back too abruptly after a calm passage |
+| `arc` | 1.00 | position | fit to the journey curve |
+| `texture` | 0.60 | pair | change of instrumentation |
+| `tempo` | 0.55 | pair | BPM compatibility |
+| `valence` | 0.35 | position | fit to the mood curve |
+| `key` | 0.22 | pair | harmonic compatibility |
+
+### Position criteria — "does this track belong *here*?"
+
+**`arc` (1.00)** — The heart of the journey. Cost is `(level − target[i])²`,
+where *level* is intensity rescaled onto the playlist's own range. Squaring
+tolerates small deviations and punishes large ones hard. It is multiplied by
+the track's feature *confidence*, so a track whose intensity was guessed from
+genre is constrained less — it floats instead of being forced into a slot.
+
+**`valence` (0.35)** — Same idea on the dark ↔ bright axis. The target curve
+stays neutral around the peaks, but in the valleys it alternates between 0.24
+(melancholic) and 0.68 (warm) so the rest points don't all feel alike. Also
+weighted by confidence.
+
+### Pair criteria — "does B follow A well?"
+
+**`smooth` (3.20)** — The dominant term: `max(0, |Δlevel| − 0.13)²`. That
+**0.13 is a dead zone** — any gap below 13% of the range costs nothing at all;
+beyond it the penalty grows quadratically. Scaled by `--smoothness`.
+
+**`drop` (−1.30)** — The only **negative** term in the model, and the one that
+implements the break rule. It fires only when intensity falls *and* heat is
+above 0.75, i.e. after roughly three sustained tracks. Value is
+`−1.30 × fall × hotness × (0.5 + rest_quality)`. Two things matter here: a
+steeper fall pays more (capped at 0.7), and when this fires the `smooth`
+penalty above is **not applied at all** — the break is exempt from the
+smoothness rule. `rest_quality` blends calm, melancholy, acousticness and
+laid-back rap, so a melancholic landing pays more than a merely quieter one.
+Scaled by `--drama`.
+
+**`relaunch` (1.10)** — The guard on the way out of a rest. If heat has drained
+to zero (a calm passage) and the rise exceeds +0.40, the cost is
+`1.10 × (Δ − 0.40)` — linear, not squared. This is what stops the sequence
+jumping straight from a ballad to a peak; it climbs back in steps.
+
+**`tempo` (0.55)** — Relative BPM gap, taking the best of seven ratios: 1, 2,
+½, 3/2, ⅔, ¾, 4/3. A 75 BPM track and a 150 BPM one therefore count as
+matched (double time), as does a 3-against-2 relationship. Capped at 0.4, and
+**skipped entirely** when either BPM is unknown.
+
+**`texture` (0.60)** — `max(0, |Δacousticness| − 0.45)`. The dead zone is very
+wide, so only a genuinely brutal change of instrumentation (wall of synths →
+lone acoustic guitar) is penalised. In practice this term rarely fires.
+
+**`key` (0.22)** — Camelot wheel distance (see *Reading the output*). The
+weakest term in the model.
+
+### Window criterion
+
+**`artist` (2.50)** — Looks back over the previous 5 tracks. For each one that
+shares an artist: `2.50 × weight`, where the weight is 1.0 for the adjacent
+track and decays to 0.2 at five tracks away. A shared album with different
+artists costs 40% of that. This is the second-strongest term, and it is what
+stops tracks by the same artist from clustering.
+
+### What the weights actually amount to
+
+The weights are **not directly comparable**, because the dead zones and the
+squaring change the scale completely. In practice:
+
+| Situation | Effective cost |
+| --- | --- |
+| Two tracks by the same artist side by side | **2.50** |
+| An intensity jump of 0.40 | 3.20 × (0.27)² = **0.23** |
+| Sitting 0.30 off the journey curve | 1.00 × (0.30)² = **0.09** |
+| Maximally incompatible keys | **0.22** |
+| An intensity jump of 0.20 | 3.20 × (0.07)² = **0.016** |
+
+So despite its 3.20 weight, `smooth` stays mild on ordinary gaps — its dead
+zone makes it permissive. The real tyrant of the model is `artist`: repeating
+an artist costs more than any musical awkwardness, which is deliberate.
+
+### Outside the cost: exploration
+
+`topk = 6` and `temperature = 0.09` penalise nothing. They make the
+construction draw at random among the 6 best candidates at each position
+(softmax) instead of always taking the first. That is what makes this a
+*shuffle* rather than a deterministic sort, and it is what `--variety`
+controls.
+
 ## Where the audio features come from
 
 Spotify's `/audio-features` endpoint returns **403 for every app created after
